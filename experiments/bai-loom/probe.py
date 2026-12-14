@@ -108,6 +108,8 @@ def main():
     parser.add_argument("--prepare", type=Path, help="new directory with links to verified weights")
     parser.add_argument("--wide-720p", action="store_true",
                         help="specialize a separate gfx1151 package for DiT RoPE and 3600-row projections")
+    parser.add_argument("--blocked-activations", action="store_true",
+                        help="write 3600-row DiT activations in 64-column blocks for --wide-720p")
     parser.add_argument("--compact-text", action="store_true",
                         help="experiment only: remove padding for short 720p prompts, no proven speedup")
     parser.add_argument("--tools", type=Path, help="CMake build's loom/src/loom/tools directory")
@@ -121,6 +123,8 @@ def main():
         parser.error("--wide-720p requires --prepare, --tools and --output")
     if args.compact_text and not args.wide_720p:
         parser.error("--compact-text requires --wide-720p")
+    if args.blocked_activations and not args.wide_720p:
+        parser.error("--blocked-activations requires --wide-720p")
     root = args.package
     card = (root / "model.json").read_bytes()
     lock = (root / "model.json.lock").read_bytes()
@@ -168,6 +172,9 @@ def main():
     if args.wide_720p:
         from wide720 import specialize
         specialize(root)
+    if args.blocked_activations:
+        from blocked720 import specialize_activations
+        specialize_activations(root)
     compact_build = None
     if args.compact_text:
         from compact_text import SHORT, specialize_text
@@ -185,7 +192,8 @@ def main():
         "geometry_cases": check_geometry(rules), "text_tokens": tokens,
         "1280x720": accepts(rules, 1280, 720, tokens),
         **({"short_prompt_compile": compact_build} if compact_build else {}),
-        "wide_720p": args.wide_720p, "offline_compile": build,
+        "wide_720p": args.wide_720p, "blocked_activations": args.blocked_activations,
+        "offline_compile": build,
         "local_assets_verified": bool(args.weights), "inference_run": False,
     }, indent=2))
 

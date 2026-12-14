@@ -1,0 +1,103 @@
+"""Write the inputs of the pinned 3600-row DiT GEMM in 64-column blocks."""
+from pathlib import Path
+
+from wide720 import ROWS, replace_once
+
+
+def blocked_reads(kernel: str) -> str:
+    # Transpose only the outer two axes. The initial 64-channel image input
+    # has one block, so its original order is already correct.
+    kernel = replace_once(kernel, "  %in_na, %w_na =", """  %depth = index.div %inputs, %c64 : index
+  %sz = index.assume %depth [ge(%depth, 1)] : index
+  %in_na, %w_na =""")
+    kernel = replace_once(kernel, "  %st_r1 =", """  %k_lane = index.assume %st_k [range(%st_k, 0, 56), multiple_of(%st_k, 8)] : index
+  %st_r1 =""")
+    kernel = replace_once(kernel, "        %next_base =", """        %nk64 = index.assume %step_inc [ge(%step_inc, 0), lt(%step_inc, %sz)] : index
+        %next_base =""")
+    layout = "view<[%rows]x[%inputs]xbf16>"
+    # One input view, eight initial loads and eight lookahead loads.
+    if kernel.count(layout) != 1 + 2 * 8:
+        raise ValueError("unexpected activation views in wide projection")
+    kernel = kernel.replace(layout, "view<[%sz]x[%rows]x64xbf16>")
+    for row in range(8):
+        for old, new in (("init_k", "c0"), ("next_k", "nk64")):
+            kernel = replace_once(kernel, f"%in_v[%ir{row}, %{old}]", f"%in_v[%{new}, %ir{row}, %k_lane]")
+    return kernel
+
+
+def write_blocks(source: str, *, norm: bool, rdna4=False) -> str:
+    # Only the two block norms feed wide GEMMs. The output norm (32768
+    # modulation elements) and the short text pass must keep row-major order.
+    if norm:
+        count, value, buf, row, col = 4, "out", "out_v", "srow", "col"
+        shape = "[%rows]x4096"
+        check = """    %is_image = index.cmp eq, %rows, %image_rows : index
+    %block_mods = index.constant 147456 : index
+    %is_block = index.cmp eq, %mod_elems, %block_mods : index
+    %pack = scalar.andi %is_image, %is_block : i1"""
+    else:
+        count, value, buf, row, col = 8, ("yb" if rdna4 else "yo"), "ov", "sq_st", "qg_c"
+        shape = "[%q_tokens]x[%width]"
+        check = "    %pack = index.cmp eq, %q_tokens, %image_rows : index"
+    stores = []
+    for i in range(count):
+        store = f"    vector.store %{value}{i}, %{buf}[%{row}, %{col}{i}] : vector<8xbf16>, view<{shape}xbf16>"
+        stores.append(store)
+        source = replace_once(source, store, "" if i < count - 1 else "    // packed stores")
+    body = f"""    %image_rows = index.constant {ROWS} : index
+{check}
+    scf.if %pack {{
+      %block_width = index.constant 64 : index
+      %dst = buffer.view %output[%origin] : buffer -> view<64x{ROWS}x64xbf16>
+      %dst_row = index.assume %{row} [range(%{row}, 0, {ROWS - 1})] : index
+"""
+    for i in range(count):
+        body += f"""      %tile{i} = index.div %{col}{i}, %block_width : index
+      %lane{i} = index.rem %{col}{i}, %block_width : index
+      %t{i} = index.assume %tile{i} [range(%tile{i}, 0, 63)] : index
+      %l{i} = index.assume %lane{i} [range(%lane{i}, 0, 56), multiple_of(%lane{i}, 8)] : index
+      vector.store %{value}{i}, %dst[%t{i}, %dst_row, %l{i}] : vector<8xbf16>, view<64x{ROWS}x64xbf16>
+"""
+    body += "    } else {\n" + "\n".join("  " + s for s in stores) + "\n    }"
+    return replace_once(source, "    // packed stores", body)
+
+
+def write_attention(source: str) -> str:
+    # Keep the layout contract with either expansion of the attention template.
+    return write_blocks(write_blocks(source, norm=False), norm=False, rdna4=True)
+
+
+def write_mlp(source: str) -> str:
+    # The pinned image MLP produces 12288 channels. A four-element vector
+    # fits entirely inside a tile, with sixteen vectors per row in that tile.
+    old = "    vector.store %outb, %o_v[%svec, %c0] : vector<4xbf16>, view<[%vec_elems]x4xbf16>"
+    return replace_once(source, old, f"""    %image_size = index.constant {ROWS * 12288} : index
+    %pack = index.cmp eq, %elements, %image_size : index
+    scf.if %pack {{
+      %vecs = index.constant 3072 : index
+      %vecs_per_tile = index.constant 16 : index
+      %r = index.div %svec, %vecs : index
+      %c = index.rem %svec, %vecs : index
+      %tile = index.div %c, %vecs_per_tile : index
+      %lane = index.rem %c, %vecs_per_tile : index
+      %sr = index.assume %r [range(%r, 0, {ROWS - 1})] : index
+      %st = index.assume %tile [range(%tile, 0, 191)] : index
+      %sl = index.assume %lane [range(%lane, 0, 15)] : index
+      %dst = buffer.view %output[%origin] : buffer -> view<192x{ROWS}x16x4xbf16>
+      vector.store %outb, %dst[%st, %sr, %sl, %c0] : vector<4xbf16>, view<192x{ROWS}x16x4xbf16>
+    }} else {{
+  {old}
+    }}""")
+
+
+def specialize_activations(pkg: Path) -> None:
+    tensor = pkg / "library/motif/tensor"
+    wide = tensor / "linear_wide.loom"
+    source = wide.read_text(encoding="utf-8")
+    start = source.index("kernel.def target(@lw_rdna3_w32) @qwen_wide_720p(")
+    wide.write_text(source[:start] + blocked_reads(source[start:]), encoding="utf-8", newline="\n")
+    for name, transform in (("modulation", lambda s: write_blocks(s, norm=True)),
+                            ("attention_expanded", write_attention),
+                            ("pointwise", write_mlp)):
+        path = tensor / (name + ".loom")
+        path.write_text(transform(path.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
