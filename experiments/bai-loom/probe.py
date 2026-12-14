@@ -71,7 +71,7 @@ def compile_image(root, tools, output, selection, tokens, wide=False):
             raise ValueError(f"unresolved setting: {key}")
     names = re.findall(r"^kernel\.def[^\n]*?@([\w.-]+)\(", ir, re.M)
     if (len(names) != len(set(names)) or len(names) != 33 + int(wide)
-            or ("qwen_tail_720p" in names) != wide):
+            or ("qwen_wide_720p" in names) != wide):
         raise ValueError(f"unexpected kernel roots: {names}")
     subprocess.run([
         tool("loom-compile"), target, linked, f"--output={artifact}",
@@ -96,7 +96,7 @@ def main():
     parser.add_argument("--weights", type=Path, help="hash original Diffusers assets in place")
     parser.add_argument("--prepare", type=Path, help="new directory with links to verified weights")
     parser.add_argument("--wide-720p", action="store_true",
-                        help="specialize a separate gfx1151 package for 3600-row DiT projections")
+                        help="specialize a separate gfx1151 package for DiT RoPE and 3600-row projections")
     parser.add_argument("--tools", type=Path, help="CMake build's loom/src/loom/tools directory")
     parser.add_argument("--output", type=Path, help="new directory for linked IR, HSACO and report")
     args = parser.parse_args()
