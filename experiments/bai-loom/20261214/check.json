@@ -1,0 +1,32 @@
+{
+  "model": "Qwen/Qwen-Image-2.1-Turbo",
+  "revision": "fc13ba1986fcb905854dc8de2f52eee395f49b5b",
+  "variant": "bf16",
+  "interface": {
+    "input": "text prompt",
+    "output": "RGBA image",
+    "denoising_steps": 8
+  },
+  "program_files": 33,
+  "asset_identities": 5,
+  "bytes": 32451556298,
+  "geometry_cases": 630,
+  "text_tokens": 128,
+  "1280x720": true,
+  "offline_compile": {
+    "target": "gfx1151",
+    "entries": 33,
+    "config": {
+      "image_tokens": 3600,
+      "text_tokens": 128,
+      "batch_items": 1,
+      "latent_height": 45,
+      "latent_width": 80
+    },
+    "spills": 0,
+    "size": 200584,
+    "sha256": "1a414d28d861d36550acc426229b0ed679345bfea13506f6d1ecdc306de3fd69"
+  },
+  "local_assets_verified": true,
+  "inference_run": false
+}

@@ -1,0 +1,1 @@
+hrx-system/runtime/src/iree/hal/driver_registry.c:406: NOT_FOUND; no driver 'amdgpu' registered
