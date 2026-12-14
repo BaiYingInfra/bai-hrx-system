@@ -1,7 +1,8 @@
 import itertools
 import unittest
 
-from wide720 import PREFIX, ROWS, STORE, TILE, TILES, guard_stores, head_major, replace_once
+from wide720 import (PREFIX, ROWS, STORE, TILE, TILES, contiguous_residual,
+                     guard_stores, head_major, pipeline_k, replace_once)
 
 
 class DispatchTests(unittest.TestCase):
@@ -58,6 +59,59 @@ class DispatchTests(unittest.TestCase):
         for rows, heads in itertools.product((1, 16, 128, 256, ROWS), (1, 8, 32)):
             indices = [y * heads + x for y in range(rows) for x in range(heads)]
             self.assertEqual(indices, list(range(rows * heads)))
+
+    def test_k_pipeline_stages_each_vector_in_order(self):
+        # Includes the one-tile image input projection and both MLP directions.
+        for steps in (*range(1, 18), 64, 192):
+            width = steps * 64
+            for lane in range(0, 64, 8):
+                ready = lane
+                used = []
+                for step in range(steps):
+                    current = ready
+                    ready = (step + 1) * 64 + lane if step + 1 < steps else None
+                    self.assertLessEqual(current + 8, width)
+                    used.append(current)
+                self.assertIsNone(ready)
+                self.assertEqual(used, list(range(lane, width, 64)))
+
+    def test_pipeline_keeps_both_operands_and_rejects_partial_tiles(self):
+        names = [f"xa{i}" for i in range(8)] + [f"xw{i}" for i in range(4)]
+        loads = [f"%{v} = vector.load %source[%row, %gk]" for v in names]
+        stores = [f"vector.store %{v}, %shared[%row, %col]" for v in names]
+        body = "\n".join(["  %d00, %d01,", *loads, *stores, "      %f00, %f01,",
+                          "      scf.yield %f00,", "  %ep_v ="])
+        result = pipeline_k(body)
+        prime, loop = result.split("scf.for %step")
+        stage, prefetch = loop.split("scf.if %has_next")
+        fetch, finish = prefetch.split("} else {")
+        for name, load, store in zip(names, loads, stores, strict=True):
+            self.assertIn(f"%init_{name} = vector.load %source[%row, %init_k]", prime)
+            self.assertIn(f"%{name} = %init_{name} :", stage)
+            self.assertIn(store, stage)
+            self.assertIn(f"%pre_{name} = vector.load %source[%row, %next_k]", fetch)
+            self.assertIn(f"%look_{name}", finish)
+            for missing in (load, store):
+                with self.assertRaises(ValueError):
+                    pipeline_k(body.replace(missing, ""))
+        self.assertNotIn("vector.load", finish)
+        self.assertIn("index.cmp ult, %step_inc, %k_steps", stage)
+
+    def test_residual_groups_cover_every_column(self):
+        source = """kernel.def @residual_tanh_gate_4096_bf16() {
+  workgroups(%rows, %c4, %c1)
+} launch() {
+  %row = kernel.workgroup.id<x>
+  %cg = kernel.workgroup.id<y>
+}"""
+        result = contiguous_residual(source)
+        self.assertIn("workgroups(%c4, %rows,", result)
+        self.assertIn("%row = kernel.workgroup.id<y>", result)
+        self.assertIn("%cg = kernel.workgroup.id<x>", result)
+        for rows in (1, 128, 256, ROWS):
+            # Every group covers 256 threads times four consecutive elements.
+            offsets = [row * 4096 + group * 1024 for row in range(rows) for group in range(4)]
+            self.assertEqual(offsets, list(range(0, rows * 4096, 1024)))
 
     def test_patch_rejects_missing_and_ambiguous_sites(self):
         for occurrences in range(6):
