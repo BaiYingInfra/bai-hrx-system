@@ -47,13 +47,19 @@ def replay(sample, directory, client, port):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("phase", choices=("smoke", "first", "warm"))
+    parser.add_argument("phase", choices=("smoke", "first", "warm", "long"))
     parser.add_argument("--port", type=int, default=18327)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     baseline = Path(__file__).with_name("baseline.jsonl")
     samples = [json.loads(line) for line in baseline.read_bytes().splitlines()]
-    selected = {"smoke": samples[:1], "first": samples[1:2], "warm": samples[2:]}[args.phase]
+    if args.phase == "long":
+        control = Path(__file__).with_name("text128.jsonl")
+        selected = [json.loads(control.read_bytes().splitlines()[-1])]
+        if selected[0]["filename"] != "07-long-1280x720.png":
+            raise ValueError("missing full-length prompt reference")
+    else:
+        selected = {"smoke": samples[:1], "first": samples[1:2], "warm": samples[2:]}[args.phase]
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     times = [replay(row, args.output, client, args.port) for row in selected]
     if args.phase == "warm":

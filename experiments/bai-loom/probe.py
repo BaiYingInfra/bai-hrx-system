@@ -89,6 +89,17 @@ def compile_image(root, tools, output, selection, tokens, wide=False):
                 sha256=sha256(artifact.read_bytes()).hexdigest())
 
 
+def verify_sampling(interface, original, prepared):
+    # The pinned program defines the schedule, all 32 blocks and the Euler loop.
+    if interface["denoising_steps"] != 8:
+        raise ValueError("the Qwen Turbo benchmark requires eight denoising steps")
+    if prepared:
+        for name in ("request", "dit_time", "dit_denoise", "dit_block"):
+            rel = Path("program") / (name + ".loom")
+            if (prepared / rel).read_bytes() != (original / rel).read_bytes():
+                raise ValueError(f"sampling program changed: {rel}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="model.json, lock and source programs")
@@ -97,6 +108,8 @@ def main():
     parser.add_argument("--prepare", type=Path, help="new directory with links to verified weights")
     parser.add_argument("--wide-720p", action="store_true",
                         help="specialize a separate gfx1151 package for DiT RoPE and 3600-row projections")
+    parser.add_argument("--compact-text", action="store_true",
+                        help="experiment only: remove padding for short 720p prompts, no proven speedup")
     parser.add_argument("--tools", type=Path, help="CMake build's loom/src/loom/tools directory")
     parser.add_argument("--output", type=Path, help="new directory for linked IR, HSACO and report")
     args = parser.parse_args()
@@ -106,6 +119,8 @@ def main():
         parser.error("--prepare requires --weights")
     if args.wide_720p and not (args.prepare and args.tools):
         parser.error("--wide-720p requires --prepare, --tools and --output")
+    if args.compact_text and not args.wide_720p:
+        parser.error("--compact-text requires --wide-720p")
     root = args.package
     card = (root / "model.json").read_bytes()
     lock = (root / "model.json.lock").read_bytes()
@@ -153,6 +168,15 @@ def main():
     if args.wide_720p:
         from wide720 import specialize
         specialize(root)
+    compact_build = None
+    if args.compact_text:
+        from compact_text import SHORT, specialize_text
+        if tokens != 128 or not accepts(rules, 1280, 720, SHORT):
+            raise ValueError("unexpected text capacity")
+        specialize_text(root)
+        compact_build = compile_image(root, args.tools, args.output.with_name(args.output.name + "-short"),
+                                      selection, SHORT, True)
+    verify_sampling(selection.service["interface"], args.package, args.prepare)
     build = compile_image(root, args.tools, args.output, selection, tokens, args.wide_720p) if args.tools else None
     print(json.dumps({
         "model": selection.model_id, "revision": metadata["sha"], "variant": selection.variant,
@@ -160,6 +184,7 @@ def main():
         "asset_identities": len(assets), "bytes": sum(a.size for a in assets.values()),
         "geometry_cases": check_geometry(rules), "text_tokens": tokens,
         "1280x720": accepts(rules, 1280, 720, tokens),
+        **({"short_prompt_compile": compact_build} if compact_build else {}),
         "wide_720p": args.wide_720p, "offline_compile": build,
         "local_assets_verified": bool(args.weights), "inference_run": False,
     }, indent=2))
