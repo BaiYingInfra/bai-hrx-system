@@ -155,7 +155,7 @@ loom_cc_test(
 
 loom_cc_library(
     name = "model",
-    srcs = ["model.c"],
+    srcs = ["model.c", "qwen_preview.h"],
     hdrs = ["model.h"],
     deps = [
         ":generator",

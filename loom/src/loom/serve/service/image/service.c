@@ -119,6 +119,8 @@ struct loom_serve_image_service_t {
                             uint64_t submission_count, iree_time_t arrival_time,
                             loom_service_image_work_t* work,
                             iree_string_builder_t* output);
+    // Nonzero while borrowing an intermediate frame from the active generator.
+    uint32_t preview_total;
     // Owned complete delivery body, independent of owner-side rejection work.
     iree_string_builder_t response;
   } cpu;
@@ -338,8 +340,9 @@ static iree_status_t loom_serve_image_cpu_run(
   iree_byte_span_t png = iree_byte_span_empty();
   IREE_TRACE_ZONE_BEGIN_NAMED(z_png, "loom_serve_image_encode_png");
   iree_status_t status = loom_serve_image_encode_rgba8_png(
-      job->request.width, job->request.height, service->cpu.rgba,
-      service->host_allocator, &png);
+      job->request.width / (service->cpu.preview_total ? 4 : 1),
+      job->request.height / (service->cpu.preview_total ? 4 : 1),
+      service->cpu.rgba, service->host_allocator, &png);
   IREE_TRACE_ZONE_END(z_png);
   const iree_time_t encoded = iree_time_now();
   job->work.png_ns = encoded - begin;
@@ -728,6 +731,24 @@ static void loom_serve_image_collect(loom_serve_image_service_t* service,
     }
   });
   if (iree_any_bit_set(ready, IMAGE_EVENT_CPU)) {
+    if (service->cpu.preview_total) {
+      loom_serve_image_job_t* job = service->cohort.jobs[0];
+      if (iree_status_is_ok(cpu_status) && iree_status_is_ok(service->status) &&
+          job->consumer.vtable &&
+          loom_serve_image_consumer_is_open(&job->consumer)) {
+        job->consumer.vtable->preview(
+            job->consumer.self, (uint32_t)job->completed_parts,
+            service->cpu.preview_total,
+            iree_string_builder_view(&service->cpu.response));
+      }
+      // Encoding a preview is best effort. Resume or cancel through the normal
+      // part boundary so input, workspace and residency remain owned.
+      service->cpu.preview_total = 0;
+      iree_status_free(cpu_status);
+      iree_status_free(cpu_rejection);
+      service->phase = IMAGE_PHASE_READY;
+      return;
+    }
     if (service->phase == IMAGE_PHASE_PREPARING ||
         service->phase == IMAGE_PHASE_BATCHING) {
       service->telemetry.totals.work.prepare_ns += service->cpu.elapsed_ns;
@@ -786,6 +807,22 @@ static void loom_serve_image_collect(loom_serve_image_service_t* service,
       ++service->telemetry.counters.batches;
     }
     if (!service->device.complete) {
+      loom_serve_image_job_t* job = service->cohort.jobs[0];
+      if (service->generator.preview && service->cohort.count == 1 &&
+          job->consumer.vtable && job->consumer.vtable->preview) {
+        uint32_t total = 0;
+        iree_const_byte_span_t frame = service->generator.preview(
+            service->generator.self, job->request.width, job->request.height,
+            &total);
+        if (frame.data_length == job->output_length / 16 &&
+            job->completed_parts < total) {
+          service->cpu.preview_total = total;
+          service->cpu.rgba = frame;
+          service->cpu.encode = job->consumer.vtable->encode;
+          loom_serve_image_schedule_cpu(service, IMAGE_PHASE_ENCODING);
+          return;
+        }
+      }
       service->phase = IMAGE_PHASE_READY;
       return;
     }

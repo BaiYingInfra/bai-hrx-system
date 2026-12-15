@@ -34,6 +34,9 @@ typedef struct loom_runtime_stage_record_options_t {
   loom_runtime_stage_workspace_t workspace;
   // Soft command target for invocation-owned parts; zero records whole roots.
   uint32_t command_quantum;
+  // End a part at each wave publishing the last output binding. The source
+  // must reserve the last argument of those dispatches for complete frames.
+  bool split_on_output;
 } loom_runtime_stage_record_options_t;
 
 // Source stage ordinals are stable even when recording produces several parts.

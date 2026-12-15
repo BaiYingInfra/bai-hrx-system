@@ -84,6 +84,10 @@ typedef struct loom_serve_image_generator_t {
   // Consumes successful completion and releases model pins. Borrowed row-major
   // RGBA8 remains live until the next invocation or model destruction.
   iree_const_byte_span_t (*complete)(void* self);
+  // Quarter-size RGBA8 preview after a nonterminal device wait.
+  // Borrowed until the next submission. Only single-image programs opt in.
+  iree_const_byte_span_t (*preview)(void* self, uint32_t width, uint32_t height,
+                                    uint32_t* total);
   // Optional owner-side cumulative parameter activity. This query reads only
   // activation-owner data, even while CPU preparation borrows the invocation.
   // NULL means the generator does not expose weight activity, not zero work.

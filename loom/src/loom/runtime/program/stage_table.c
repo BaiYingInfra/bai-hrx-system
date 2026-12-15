@@ -101,7 +101,7 @@ static iree_status_t loom_runtime_stage_table_record(
     loom_runtime_stage_table_t* table,
     const loom_runtime_stage_record_options_t* options,
     const loom_runtime_jit_stage_t* stage) {
-  if (!options->command_quantum) {
+  if (!options->command_quantum && !options->split_on_output) {
     return loom_runtime_stage_table_append(table, options, stage, NULL);
   }
   const loom_cmd_program_t* program = loom_runtime_jit_stage_program(stage);
@@ -112,7 +112,7 @@ static iree_status_t loom_runtime_stage_table_record(
   iree_status_t status = iree_ok_status();
   while (iree_status_is_ok(status) &&
          loom_cmd_program_barrier_wave_iterator_next(&iterator, &wave)) {
-    if (range.command_count &&
+    if (options->command_quantum && range.command_count &&
         (uint64_t)range.command_count + wave.commands.command_count >
             options->command_quantum) {
       status = loom_runtime_stage_table_append(table, options, stage, &range);
@@ -120,8 +120,22 @@ static iree_status_t loom_runtime_stage_table_record(
       range.command_count = 0;
     }
     range.command_count += wave.commands.command_count;
+    if (options->split_on_output) {
+      const uint32_t end =
+          wave.commands.first_command + wave.commands.command_count;
+      for (uint32_t i = wave.commands.first_command; i < end; ++i) {
+        if (loom_cmd_program_ends_with_binding(program, i,
+                                               options->binding_count - 1)) {
+          status =
+              loom_runtime_stage_table_append(table, options, stage, &range);
+          range.first_command = end;
+          range.command_count = 0;
+          break;
+        }
+      }
+    }
   }
-  if (iree_status_is_ok(status)) {
+  if (iree_status_is_ok(status) && range.command_count) {
     status = loom_runtime_stage_table_append(table, options, stage, &range);
   }
   return status;

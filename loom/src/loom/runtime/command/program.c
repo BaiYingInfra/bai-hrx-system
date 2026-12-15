@@ -95,6 +95,28 @@ iree_const_byte_span_t loom_cmd_program_command_argument_data(
       schema.argument_byte_length);
 }
 
+bool loom_cmd_program_ends_with_binding(const loom_cmd_program_t* program,
+                                        uint32_t ordinal, uint32_t binding) {
+  const loom_cmd_program_command_t cmd =
+      loom_cmd_program_command_at(program, ordinal);
+  if (loom_cmd_program_command_kind_base(cmd.kind) !=
+      LOOM_CMD_PROGRAM_COMMAND_KIND_DISPATCH_DIRECT)
+    return false;
+  const loom_cmd_program_entry_schema_t schema =
+      loom_cmd_program_entry_schema_at(program, cmd.argument_schema_index);
+  if (!schema.argument_count ||
+      loom_cmd_program_entry_schema_kind_at(program, &schema,
+                                            schema.argument_count - 1) !=
+          LOOM_CMD_PROGRAM_ARGUMENT_KIND_BUFFER)
+    return false;
+  const iree_const_byte_span_t args =
+      loom_cmd_program_command_argument_data(program, &cmd);
+  const loom_cmd_program_buffer_ref_t ref = loom_cmd_program_decode_buffer_ref(
+      args.data + args.data_length - LOOM_CMD_PROGRAM_BUFFER_REF_SIZE);
+  return ref.role == LOOM_CMD_PROGRAM_BUFFER_ROLE_REBINDABLE &&
+         ref.root_index == binding && ref.byte_offset == 0;
+}
+
 loom_cmd_program_command_t loom_cmd_program_command_at(
     const loom_cmd_program_t* program, uint32_t index) {
   IREE_ASSERT_ARGUMENT(program);

@@ -51,6 +51,9 @@ typedef struct loom_serve_image_consumer_vtable_t {
   // Relinquishes a dead destination immediately, independently of semantic
   // input and CPU/device retirement.
   void (*discard)(void* self);
+  // Optional nonterminal delivery on the owner, after CPU encoding.
+  void (*preview)(void* self, uint32_t step, uint32_t total,
+                  iree_string_view_t response);
 } loom_serve_image_consumer_vtable_t;
 
 typedef struct loom_serve_image_consumer_t {

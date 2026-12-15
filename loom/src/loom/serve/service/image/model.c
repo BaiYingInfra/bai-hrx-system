@@ -20,6 +20,7 @@
 #include "loom/runtime/program/program.h"
 #include "loom/runtime/program/stage_set.h"
 #include "loom/runtime/program/tokenizer_load.h"
+#include "loom/serve/service/image/qwen_preview.h"
 #include "loom/service/executables.h"
 #include "loomc/iree.h"
 
@@ -36,6 +37,7 @@ struct loom_serve_image_model_t {
   uint64_t batch_limit;
   // Soft per-submission command target, rounded to full barrier waves.
   uint32_t command_quantum;
+  bool frames;
   // Immutable tokenizer reused by each independent request encoder.
   loom_runtime_tokenizer_t* tokenizer;
   // Borrowed execution device, outliving the model.
@@ -535,6 +537,17 @@ static iree_status_t loom_serve_image_model_link(
   IREE_RETURN_IF_ERROR(loom_runtime_residency_allocate(
       loom_runtime_pool_residency_cache(model->pool), model->execution,
       group ? 1 : 0, &group, host_allocator, &model->residency));
+  // Explicit source contract: one x0 or final RGBA publication per part,
+  // followed by feedback before resuming the same invocation and its live
+  // workspace.
+  model->frames = iree_string_view_equal(
+      loom_runtime_preparation_stage(model->preparation, 0)->root,
+      IREE_SV("qwen21_generate_x0"));
+  if (model->frames && (model->command_quantum || model->batch_limit != 1)) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "frame output requires single-image, unsliced execution");
+  }
   const loom_service_executable_options_t options = {
       .device = model->owner,
       .pool = model->pool,
@@ -552,7 +565,8 @@ static iree_status_t loom_serve_image_model_link(
                     .command_mode = command_mode,
                     .binding_count = 2,
                     .workspace = LOOM_RUNTIME_STAGE_WORKSPACE_INVOCATION,
-                    .command_quantum = model->command_quantum},
+                    .command_quantum = model->command_quantum,
+                    .split_on_output = model->frames},
       .cache = model->specialization_cache,
       .parameter_cache = {16, 1024 * 1024 * 1024}};
   IREE_RETURN_IF_ERROR(loom_runtime_stage_table_allocate(
@@ -1077,6 +1091,8 @@ static iree_status_t loom_serve_image_model_submit_stage(
       iree_hal_buffer_variant_from_ptr_borrowed(&model->control.hal_types,
                                                 model->invocation.workspace),
   };
+  const uint64_t feedback =
+      loom_runtime_execution_frontier(model->execution).values[1];
   iree_vm_variant_t result = {0};
   iree_status_t status = iree_vm_invoke(
       loom_runtime_program_invocation(model->control.program),
@@ -1084,6 +1100,12 @@ static iree_status_t loom_serve_image_model_submit_stage(
       (iree_vm_variant_span_t){&result, 1});
   if (iree_status_is_ok(status)) {
     status = iree_vm_i32_from_variant(result, &model->invocation.cursor);
+    if (iree_status_is_ok(status) && model->frames &&
+        loom_runtime_execution_frontier(model->execution).values[1] ==
+            feedback) {
+      status = iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                                "frame program omitted output feedback");
+    }
   }
   iree_vm_variant_span_reset(iree_vm_variant_span_from_array(arguments));
   iree_vm_variant_span_reset((iree_vm_variant_span_t){&result, 1});
@@ -1515,6 +1537,15 @@ static bool loom_serve_image_generator_is_pending(void* self) {
   return loom_serve_image_model_is_pending(self);
 }
 
+static iree_const_byte_span_t loom_serve_image_generator_preview(
+    void* self, uint32_t width, uint32_t height, uint32_t* total) {
+  loom_serve_image_model_t* model = self;
+  *total = loom_service_executables_stage(model->executables,
+                                          model->invocation.stage)
+               ->part_count;
+  return loom_qwen_preview(model->output, width, height);
+}
+
 loom_serve_image_generator_t loom_serve_image_model_generator(
     loom_serve_image_model_t* model) {
   return (loom_serve_image_generator_t){
@@ -1528,6 +1559,7 @@ loom_serve_image_generator_t loom_serve_image_model_generator(
       .try_admit = loom_serve_image_generator_admit,
       .submit = loom_serve_image_generator_submit,
       .complete = loom_serve_image_generator_complete,
+      .preview = model->frames ? loom_serve_image_generator_preview : NULL,
       .parameter_activity = loom_serve_image_generator_parameter_activity,
       .query_status = loom_serve_image_generator_query_status,
       .is_pending = loom_serve_image_generator_is_pending,

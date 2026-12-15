@@ -140,11 +140,14 @@ static iree_status_t loom_serve_image_request_decode(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "trailing image JSON");
   }
-  loom_serve_image_field_t fields[] = {
-      {"prompt", IMAGE_STRING},         {"seed", IMAGE_STRING | IMAGE_NUMBER},
-      {"loras", IMAGE_ARRAY},           {"model", IMAGE_STRING},
-      {"size", IMAGE_STRING},           {"n", IMAGE_NUMBER},
-      {"response_format", IMAGE_STRING}};
+  loom_serve_image_field_t fields[] = {{"prompt", IMAGE_STRING},
+                                       {"seed", IMAGE_STRING | IMAGE_NUMBER},
+                                       {"loras", IMAGE_ARRAY},
+                                       {"model", IMAGE_STRING},
+                                       {"size", IMAGE_STRING},
+                                       {"n", IMAGE_NUMBER},
+                                       {"response_format", IMAGE_STRING},
+                                       {"output_format", IMAGE_STRING}};
   loom_serve_image_fields_t object_fields = {fields, IREE_ARRAYSIZE(fields)};
   IREE_RETURN_IF_ERROR(iree_json_enumerate_object_typed(
       object, loom_serve_image_field_visit, &object_fields));
@@ -194,10 +197,13 @@ static iree_status_t loom_serve_image_request_decode(
     IREE_RETURN_IF_ERROR(iree_json_parse_uint64(fields[5].value, &count));
   }
   if (count != 1 ||
+      (fields[7].value.data &&
+       !iree_string_view_equal(fields[7].value, IREE_SV("png"))) ||
       (fields[6].value.data &&
        !iree_string_view_equal(fields[6].value, IREE_SV("b64_json")))) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "select n=1 and response_format='b64_json'");
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "select n=1, response_format='b64_json' and output_format='png'");
   }
   char* decoded = NULL;
   iree_host_size_t capacity = 0;
@@ -358,6 +364,105 @@ static iree_status_t loom_serve_image_http_end(void* self,
       claim, response_status, iree_string_builder_view(output), out_delivered);
 }
 
+// The first frame upgrades the claim to SSE. A source without intermediate
+// outputs keeps the ordinary one-shot JSON response, including error handling.
+typedef struct loom_serve_image_frames_t {
+  iree_allocator_t allocator;
+  loom_serve_http_claim_t* claim;
+  loom_serve_http_stream_t* stream;
+  uint32_t total;
+} loom_serve_image_frames_t;
+
+static bool loom_serve_image_frames_open(void* self) {
+  loom_serve_image_frames_t* frames = self;
+  return frames->claim ? loom_serve_http_claim_is_open(frames->claim)
+                       : loom_serve_http_stream_is_open(frames->stream);
+}
+
+static void loom_serve_image_frames_discard(void* self) {
+  loom_serve_image_frames_t* frames = self;
+  if (frames->claim) {
+    loom_serve_http_claim_abort(frames->claim);
+  } else {
+    loom_serve_http_stream_abort(frames->stream);
+  }
+  iree_allocator_free(frames->allocator, frames);
+}
+
+static iree_status_t loom_serve_image_frame_send(
+    loom_serve_image_frames_t* frames, uint32_t step, uint32_t total,
+    iree_string_view_t response, bool* delivered) {
+  *delivered = false;
+  iree_string_builder_t event;
+  iree_string_builder_initialize(frames->allocator, &event);
+  iree_status_t status = iree_string_builder_append_format(
+      &event, "data: {\"step\":%u,\"total\":%u,\"result\":", step, total);
+  if (iree_status_is_ok(status)) {
+    status = iree_string_builder_append_string(&event, response);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_string_builder_append_cstring(&event, "}\n\n");
+  }
+  if (iree_status_is_ok(status)) {
+    const loom_serve_http_packet_t packet =
+        loom_serve_http_packet_from_bytes(iree_string_builder_view(&event));
+    loom_serve_transport_delivery_t delivery =
+        LOOM_SERVE_TRANSPORT_DELIVERY_CLOSED;
+    if (frames->claim) {
+      const loom_serve_http_response_head_t head = {
+          .status = LOOM_SERVE_HTTP_STATUS_OK,
+          .content_type = IREE_SV("text/event-stream"),
+      };
+      status = loom_serve_http_claim_start_event_stream(
+          frames->claim, &head, &packet, &frames->stream, &delivery);
+    } else {
+      status = loom_serve_http_stream_send(frames->stream, &packet, &delivery);
+    }
+    if (iree_status_is_ok(status) &&
+        delivery == LOOM_SERVE_TRANSPORT_DELIVERY_ACCEPTED) {
+      frames->claim = NULL;
+      frames->total = total;
+      *delivered = true;
+    }
+  }
+  iree_string_builder_deinitialize(&event);
+  return status;
+}
+
+static void loom_serve_image_frames_preview(void* self, uint32_t step,
+                                            uint32_t total,
+                                            iree_string_view_t response) {
+  // Do not queue obsolete frames behind a slow client.
+  bool delivered = false;
+  iree_status_ignore(
+      loom_serve_image_frame_send(self, step, total, response, &delivered));
+}
+
+static iree_status_t loom_serve_image_frames_end(
+    void* self, loom_serve_image_result_t result, const iree_status_t status,
+    iree_string_builder_t* output, bool* delivered) {
+  loom_serve_image_frames_t* frames = self;
+  iree_status_t sent = iree_ok_status();
+  *delivered = false;
+  if (frames->claim) {
+    sent = loom_serve_image_http_end(frames->claim, result, status, output,
+                                     delivered);
+  } else {
+    if (result == LOOM_SERVE_IMAGE_RESULT_COMPLETED) {
+      sent = loom_serve_image_frame_send(frames, frames->total, frames->total,
+                                         iree_string_builder_view(output),
+                                         delivered);
+    }
+    if (*delivered) {
+      loom_serve_http_stream_finish(frames->stream);
+    } else {
+      loom_serve_http_stream_abort(frames->stream);
+    }
+  }
+  iree_allocator_free(frames->allocator, frames);
+  return sent;
+}
+
 static loom_serve_image_consumer_t loom_serve_image_http_consumer(
     loom_serve_http_claim_t* claim) {
   static const loom_serve_image_consumer_vtable_t vtable = {
@@ -415,6 +520,28 @@ static void loom_serve_image_http_accept(void* self,
   loom_serve_image_request_t image_request = {0};
   iree_status_t request_status = loom_serve_image_http_parse(
       loom_serve_http_request_body_text(request), &options, &image_request);
+  iree_string_view_t accept = iree_string_view_empty();
+  if (iree_status_is_ok(request_status) &&
+      loom_serve_http_request_lookup_header(request, IREE_SV("Accept"),
+                                            &accept) &&
+      iree_string_view_starts_with(accept, IREE_SV("text/event-stream"))) {
+    static const loom_serve_image_consumer_vtable_t frames_vtable = {
+        .is_open = loom_serve_image_frames_open,
+        .encode = loom_serve_image_http_encode,
+        .end = loom_serve_image_frames_end,
+        .discard = loom_serve_image_frames_discard,
+        .preview = loom_serve_image_frames_preview,
+    };
+    loom_serve_image_frames_t* frames = NULL;
+    request_status = iree_allocator_malloc(options.host_allocator,
+                                           sizeof(*frames), (void**)&frames);
+    if (iree_status_is_ok(request_status)) {
+      *frames = (loom_serve_image_frames_t){.allocator = options.host_allocator,
+                                            .claim = claim};
+      consumer = (loom_serve_image_consumer_t){.self = frames,
+                                               .vtable = &frames_vtable};
+    }
+  }
   bool accepted = false;
   if (iree_status_is_ok(request_status)) {
     request_status = loom_serve_image_service_try_accept(

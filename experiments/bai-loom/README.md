@@ -127,3 +127,29 @@ python probe.py "$run/src" "$run/meta.json" --weights "$weights" --prepare "$run
 ```
 
 基线组另用新目录并去掉 `--blocked-activations`。等待 /v1/models 列出模型，在另一终端分别执行 `python replay.py "$run/images" smoke`、`python replay.py "$run/images" first`、`python replay.py "$run/images" warm`。每阶段先复核图像和驱动状态，再进入下一阶段。异常、超时或驱动错误时停止。使用 `python test_wide720.py` 验证分块的覆盖和互斥性。
+
+## 创作页逐步预览
+
+使用本分支的 `loom-serve`。先按上文验证分块模型包，再在同一卷创建独立的预览包。模型权重和分词器使用只读方式访问的硬链接，不要对任一目录中的共享资产做原地修改。原模型包仍可用于无预览基线。
+
+```powershell
+python preview.py "$run/model" "$run/preview"
+& "$tools/loom-serve/loom-serve.exe" "--model=$run/preview/model.json" --preset=image --device=amdgpu://0 --pool_backing=fixed --listen=127.0.0.1:18327
+```
+
+服务就绪后，在另一终端运行 `python replay.py "$run/frames" smoke --previews` 和 `python replay.py "$run/frames" first --previews`。分别检查 256×256 和 1280×720 的 8 次到达时间、缩略图尺寸和最终 PNG 的 SHA-256。对比耗时要使用相同的预热顺序、种子、提示词和分辨率，单列首次编译和权重驻留时间。
+
+创作页对 `/v1/images/generations` 发送 `Accept: text/event-stream, application/json`。每个 SSE 事件只有一行 `data`，其中 `step` 从 1 开始，`total` 为总步数，`result` 沿用原 JSON 的 `data[0].b64_json`。只有 `step == total` 时才可保存。传输拥塞时可跳过中间帧，断流不能把预览当成成品。普通包和未请求 SSE 的客户端继续使用单次 JSON 响应。
+
+预览包的命令根为 `qwen21_generate_x0`，单请求执行，禁用额外的 command_quantum 切分。每个去噪步骤最后一次向输出缓冲区的写入结束一个提交段，控制程序在该段返回前提交反馈。第 1 至 7 步额外计算 `x0 = x_t - sigma_t * velocity`，每个 16×16 图块只回读 64 个 BF16 值。CPU 在同一输出缓冲区的空闲部分投影到 4×4 RGB，预览宽高分别为原图的四分之一。第 8 步沿用完整 VAE。预览不回写采样输入，也不重复执行前面的步骤。
+
+`qwen_preview.h` 的投影只适用于这个模型。用 6 张本地 512×512 生成图的最终潜变量和对应 VAE 图像拟合，题材包括水果市场、山湖、瓷砖、花园人像、夜景和海滩。按图块取 4×4 区域均值，将目标分为全块 RGB 均值与 16 个子块的平均通道亮度残差。对中心化的 64 维输入分别做岭回归，正则项系数为 8 和 900，截距单独计算。权重按四分之一色阶量化。预览用于观察构图，颜色、纹理和透明度以最终 PNG 为准。
+
+2026-12-15，Windows x64，AI 300W，Radeon 8060S，单请求，1280×720，红色立方体提示词，种子 42。同一服务二进制，按包分组重启，每组首次整图请求单列，随后连续测三张。记录从客户端发起请求到解析出 PNG 的墙钟秒数。
+
+| 模型包 | 首次请求 | 预热后 3 次 | 预热后中位数 |
+| --- | ---: | --- | ---: |
+| 普通分块包 | 25.657 | 16.734、16.875、17.141 | 16.875 |
+| 逐步预览包 | 24.312 | 17.016、16.984、16.750 | 16.984 |
+
+预热后预览首帧中位数 2.843 秒。最终 PNG 的 SHA-256 全部与 sizes-blocked.jsonl 的 1280×720 记录一致。本次中位数差 0.109 秒，约 0.65%，小于组内波动。该结果适用于本机单图推理，未测多请求吞吐。

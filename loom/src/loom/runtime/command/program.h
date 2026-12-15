@@ -379,6 +379,11 @@ iree_const_byte_span_t loom_cmd_program_command_argument_data(
     const loom_cmd_program_t* program,
     const loom_cmd_program_command_t* command);
 
+// Whether a direct dispatch passes the given rebindable root at offset
+// zero as its last argument. Used by source-defined output boundaries.
+bool loom_cmd_program_ends_with_binding(const loom_cmd_program_t* program,
+                                        uint32_t ordinal, uint32_t binding);
+
 // Returns one validated command table entry.
 loom_cmd_program_command_t loom_cmd_program_command_at(
     const loom_cmd_program_t* program, uint32_t index);
