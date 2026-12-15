@@ -43,12 +43,22 @@ def check_geometry(rules):
     return n
 
 
-def compile_image(root, tools, output, selection, tokens, wide=False):
+def parse_size(value):
+    if not re.fullmatch(r"[1-9][0-9]{0,3}x[1-9][0-9]{0,3}", value):
+        raise argparse.ArgumentTypeError("use WIDTHxHEIGHT, e.g. 1280x736")
+    width, height = map(int, value.split("x"))
+    return width, height
+
+
+def compile_image(root, tools, output, selection, tokens, wide=False, size=(1280, 720)):
     """Cross-compile the generation kernels, without opening a GPU device."""
     def tool(name):
         exe = name + (".exe" if sys.platform == "win32" else "")
         return (tools / name / exe).resolve(strict=True)
 
+    width, height = size
+    if not accepts(selection.service["constraints"], width, height, tokens):
+        raise ValueError(f"unsupported geometry {width}x{height} with {tokens} text tokens")
     output.mkdir(parents=True, exist_ok=False)
     linked = (output / "image.loom").resolve()
     artifact = (output / "image.hsaco").resolve()
@@ -56,8 +66,8 @@ def compile_image(root, tools, output, selection, tokens, wide=False):
     target = "--target=amdgpu:gfx1151"
     entry = "program/generate.loom"
     # Replace the package's standalone square defaults with serving dimensions.
-    config = dict(image_tokens=3600, text_tokens=tokens, batch_items=1,
-                  latent_height=45, latent_width=80)
+    config = dict(image_tokens=(width // 16) * (height // 16), text_tokens=tokens, batch_items=1,
+                  latent_height=height // 16, latent_width=width // 16)
     libraries = selection.document["programs"]["source"]["libraries"]
     subprocess.run([
         tool("loom-link"), "--mode=link", target, "--root=@generate_image",
@@ -70,8 +80,8 @@ def compile_image(root, tools, output, selection, tokens, wide=False):
         if f"config.def @qwen21.{key} = {value} :" not in ir:
             raise ValueError(f"unresolved setting: {key}")
     names = re.findall(r"^kernel\.def[^\n]*?@([\w.-]+)\(", ir, re.M)
-    if (len(names) != len(set(names)) or len(names) != 33 + int(wide)
-            or ("qwen_wide_720p" in names) != wide):
+    if (len(names) != len(set(names)) or len(names) != 33
+            or ("qwen_wide" in names) != wide):
         raise ValueError(f"unexpected kernel roots: {names}")
     subprocess.run([
         tool("loom-compile"), target, linked, f"--output={artifact}",
@@ -106,10 +116,12 @@ def main():
     parser.add_argument("metadata", type=Path, help="checkpoint Hub revision JSON with blobs=true")
     parser.add_argument("--weights", type=Path, help="hash original Diffusers assets in place")
     parser.add_argument("--prepare", type=Path, help="new directory with links to verified weights")
-    parser.add_argument("--wide-720p", action="store_true",
-                        help="specialize a separate gfx1151 package for DiT RoPE and 3600-row projections")
+    parser.add_argument("--size", type=parse_size, default="1280x720", metavar="WIDTHxHEIGHT",
+                        help="geometry for the offline compile check, not a serving restriction")
+    parser.add_argument("--wide", "--wide-720p", action="store_true",
+                        help="specialize a separate gfx1151 package for DiT RoPE and multi-resolution projections")
     parser.add_argument("--blocked-activations", action="store_true",
-                        help="write 3600-row DiT activations in 64-column blocks for --wide-720p")
+                        help="write DiT image activations in 64-column blocks (implies --wide)")
     parser.add_argument("--compact-text", action="store_true",
                         help="experiment only: remove padding for short 720p prompts, no proven speedup")
     parser.add_argument("--tools", type=Path, help="CMake build's loom/src/loom/tools directory")
@@ -119,12 +131,13 @@ def main():
         parser.error("--tools and --output must be supplied together")
     if args.prepare and not args.weights:
         parser.error("--prepare requires --weights")
-    if args.wide_720p and not (args.prepare and args.tools):
-        parser.error("--wide-720p requires --prepare, --tools and --output")
-    if args.compact_text and not args.wide_720p:
-        parser.error("--compact-text requires --wide-720p")
-    if args.blocked_activations and not args.wide_720p:
-        parser.error("--blocked-activations requires --wide-720p")
+    args.wide = args.wide or args.blocked_activations
+    if args.wide and not (args.prepare and args.tools):
+        parser.error("--wide requires --prepare, --tools and --output")
+    if args.compact_text and not args.wide:
+        parser.error("--compact-text requires --wide")
+    if args.compact_text and args.size != (1280, 720):
+        parser.error("--compact-text is a separate 1280x720 experiment")
     root = args.package
     card = (root / "model.json").read_bytes()
     lock = (root / "model.json.lock").read_bytes()
@@ -150,8 +163,15 @@ def main():
         raise ValueError("unexpected source programs")
     rules = selection.service["constraints"]
     tokens = selection.settings["execution"]["text_tokens"]
-    if not accepts(rules, 1280, 720, tokens):
-        raise ValueError("720p rejected by model constraints")
+    # Encoder MLP shares the activation kernel with the image DiT. The
+    # pinned encoder has 16 extra rows and must stay on the short path.
+    if args.wide:
+        from wide720 import TILE
+        if tokens + 16 >= TILE:
+            raise ValueError("text and encoder rows must be below the projection tile size")
+    width, height = args.size
+    if not accepts(rules, width, height, tokens):
+        parser.error(f"{width}x{height} rejected by model constraints")
     if args.prepare:
         args.prepare.mkdir(parents=True, exist_ok=False)
         for name in [*sources, "model.json", "model.json.lock"]:
@@ -169,7 +189,7 @@ def main():
             if not dest.samefile(orig):
                 raise ValueError(f"wrong linked asset: {name}")
         root = args.prepare
-    if args.wide_720p:
+    if args.wide:
         from wide720 import specialize
         specialize(root)
     if args.blocked_activations:
@@ -184,15 +204,17 @@ def main():
         compact_build = compile_image(root, args.tools, args.output.with_name(args.output.name + "-short"),
                                       selection, SHORT, True)
     verify_sampling(selection.service["interface"], args.package, args.prepare)
-    build = compile_image(root, args.tools, args.output, selection, tokens, args.wide_720p) if args.tools else None
+    build = None
+    if args.tools:
+        build = compile_image(root, args.tools, args.output, selection, tokens, args.wide, args.size)
     print(json.dumps({
         "model": selection.model_id, "revision": metadata["sha"], "variant": selection.variant,
         "interface": selection.service["interface"], "program_files": len(sources),
         "asset_identities": len(assets), "bytes": sum(a.size for a in assets.values()),
         "geometry_cases": check_geometry(rules), "text_tokens": tokens,
-        "1280x720": accepts(rules, 1280, 720, tokens),
+        f"{width}x{height}": True,
         **({"short_prompt_compile": compact_build} if compact_build else {}),
-        "wide_720p": args.wide_720p, "blocked_activations": args.blocked_activations,
+        "wide": args.wide, "blocked_activations": args.blocked_activations,
         "offline_compile": build,
         "local_assets_verified": bool(args.weights), "inference_run": False,
     }, indent=2))

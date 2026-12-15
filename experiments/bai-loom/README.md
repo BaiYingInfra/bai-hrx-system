@@ -1,8 +1,46 @@
-# AI 300W 的 Qwen-Image-2.1-Turbo 720P 实验
+# AI 300W 的 Qwen-Image-2.1-Turbo 多分辨率生图
 
 2026-12-14，Windows x64，Radeon 8060S（gfx1151），驱动 32.0.31007.5012，128 GiB 统一内存，显卡专用分区 96 GiB。HRX 基于 ROCm 官方 main 的 `3bb643aa5e48f676d5eb5028acc6f5dac05f51fa`，MSVC 19.44、CMake 4.3.4、Ninja 1.13.2、Release。旧实验提交 `96e33e467e1d97dda196853dcbbe632b7df218b9` 与该上游的差异仅在 experiments/bai-loom。本目录沿用其权重与程序校验探针。
 
-## 瓶颈和改动
+## 多分辨率分块
+
+准备模型包时传入 `--blocked-activations` 即可同时启用宽投影和激活分块。一个包、一个服务进程能连续处理不同分辨率，不需要按尺寸重新打包。请求用 `size` 指定原生尺寸，例如 `1280x720`、`1280x736`、`736x1280` 或 `1024x1024`。离线检查的 `--size` 默认是 `1280x720`，仅决定本次检查的编译配置。未传任何优化开关仍使用原始模型程序。`--wide` 单独启用宽投影并兼容旧名 `--wide-720p`。历史 720P 结果请按下文对应提交复现。
+
+模型原有尺寸限制继续生效。宽、高各为 64 到 8192 之间的 16 的倍数，图像行数 R = (宽 / 16) × (高 / 16) 也是 16 的倍数，且 R + 文本位置数 ≤ 65536。例如 1920×1080 的高度不满足条件，1920×1088 通过离线编译。实际生成还取决于设备内存。服务不在此处缩放或裁剪。
+
+### 调度与回归条件
+
+Loom 链接每种尺寸的生成程序时读取 `qwen21.image_tokens`。R 至少为 256 时，图像输入和 DiT 块内投影统一使用 256×128 内核。整除 256 时也走这条路径，否则旧的宽投影会把分块输入当作行优先数据读取。R 小于 256 时沿用 64×64 投影和行优先布局。文本位置为 128，编码器另加 16 行。准备脚本校验两者均小于 256，避免共享的 SwiGLU 写错布局。输出归一化仍按行写入。
+
+- 行块数为 ⌈R / 256⌉。第 i 块的读取起点为 min(256i, R − 256)。末块左移后只写绝对行号 ≥ 256i 的行，因此连续两块没有重复写入或缺口。两个写回阶段都检查尾块，完整块直接写出。
+- 激活宽度为 K 时，第 r 行、第 c 列的偏移为 `((c // 64) * R + r) * 64 + c % 64`。按 64 再按 R 做带余除法可恢复列块、行和块内列。图像输入 K = 64 时偏移不变。
+- `python -m unittest discover` 检查全部合法尾块长度、工作组映射、向量读写和小图回退条件。服务就绪后运行 `python replay.py "$run/sizes" sizes`，串行切换 12 个尺寸，最后回到 256×256。每次检查 PNG 尺寸、RGBA 和 SHA-256，输出目录需为空。
+
+### 2026-12-15 同机切换尺寸
+
+AI 300W 的 Windows Release 服务来自 `e44bed8c`。对照为 `a2161d3f` 的第五轮分块包。两组各自启动服务，保持同一进程按表中顺序串行请求，固定 8 步、BF16、相同的红色立方体提示词及种子 42。时间从请求到原生 PNG 解码写盘，含首次使用各尺寸的开销，不含启动服务。各尺寸单次测量，未锁频，期间主机有其他检查任务，不能据此判断小幅性能变化。对比[旧包记录](sizes-control.jsonl)和[通用包记录](sizes-blocked.jsonl)，13 对 PNG 逐字节一致，首尾 256 方图也一致。
+
+| 原生尺寸 | 旧包（秒） | 通用包（秒） |
+|---|---:|---:|
+| 256×256 首张 | 10.82 | 9.74 |
+| 128×128 | 5.28 | 4.30 |
+| 272×256 | 4.74 | 3.60 |
+| 480×256 | 6.00 | 3.93 |
+| 512×512 | 6.81 | 6.02 |
+| 768×512 | 9.80 | 8.69 |
+| 512×768 | 9.53 | 8.51 |
+| 768×768 | 13.93 | 12.41 |
+| 1024×1024 | 25.24 | 22.82 |
+| 736×1280 | 36.55 | 17.29 |
+| 1280×720 | 17.61 | 17.29 |
+| 1280×736 | 37.62 | 17.18 |
+| 256×256 回切 | 3.03 | 2.79 |
+
+最初在内核运行时计算行数的版本，1280×720 用时 19.83 秒。改用阶段配置并让完整块直接写入后为 17.29 秒。1280×736 的离线编译产物包含 33 个内核，寄存器溢出计数为 0，`image.hsaco` SHA-256 为 `c15aecae8d2fde3f6aedc73c5d11a913ba0177f69c6c61a138acdfa4eb1f5bc7`。本轮未验证 Linux 和其他 GPU。
+
+## 720P 实验历史
+
+### 瓶颈和改动
 
 1280×720 对应 80×45 = 3600 行图像 token。原调度要求行数整除 256，余下 16 行就会使全部投影回退到 64×64 内核。第一版 `b35619cceceae027d62db6f6fc817d79d00c9a8c` 用 14 个 256 行的大块处理前 3584 行，尾部单独启动一次小矩阵乘法。
 
@@ -84,8 +122,8 @@
 ```powershell
 hf download roundhouse-is/Qwen-Image-2.1-Turbo-loom --revision aa520f608ef77a4dd27db38a93a10a55019cb248 --local-dir "$run/src"
 curl.exe -fsSL 'https://huggingface.co/api/models/Qwen/Qwen-Image-2.1-Turbo/revision/fc13ba1986fcb905854dc8de2f52eee395f49b5b?blobs=true' -o "$run/meta.json"
-python probe.py "$run/src" "$run/meta.json" --weights "$weights" --prepare "$run/model" --tools "$tools" --output "$run/compiled" --wide-720p
+python probe.py "$run/src" "$run/meta.json" --weights "$weights" --prepare "$run/model" --tools "$tools" --output "$run/compiled" --blocked-activations --size 1280x736
 & "$tools/loom-serve/loom-serve.exe" "--model=$run/model/model.json" --preset=image --device=amdgpu://0 --pool_backing=fixed --listen=127.0.0.1:18327
 ```
 
-基线组另用新目录并去掉 `--wide-720p`。等待 /v1/models 列出模型，在另一终端分别执行 `python replay.py "$run/images" smoke`、`python replay.py "$run/images" first`、`python replay.py "$run/images" warm`。每阶段先复核图像和驱动状态，再进入下一阶段。异常、超时或驱动错误时停止。使用 `python test_wide720.py` 验证分块的覆盖和互斥性。
+基线组另用新目录并去掉 `--blocked-activations`。等待 /v1/models 列出模型，在另一终端分别执行 `python replay.py "$run/images" smoke`、`python replay.py "$run/images" first`、`python replay.py "$run/images" warm`。每阶段先复核图像和驱动状态，再进入下一阶段。异常、超时或驱动错误时停止。使用 `python test_wide720.py` 验证分块的覆盖和互斥性。

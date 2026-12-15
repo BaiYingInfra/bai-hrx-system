@@ -1,10 +1,9 @@
 """Specialize the pinned Qwen image program for gfx1151 without changing weights."""
 from pathlib import Path
 
-ROWS = 80 * 45
 TILE = 256
-TILES = (ROWS + TILE - 1) // TILE
-PREFIX = (TILES - 1) * TILE
+IMAGE_CONFIG = ("config.decl @qwen21.image_tokens : %value: index where "
+                "[range(%value, 16, 65536), multiple_of(%value, 16)]")
 STORE = "vector.store %ev, %out_v[%gr, %ep_gk] : vector<8xbf16>, view<[%rows]x[%outputs]xbf16>"
 
 
@@ -15,22 +14,19 @@ def replace_once(source: str, old: str, new: str) -> str:
 
 
 def guard_stores(kernel: str) -> str:
-    # The two epilogue loops write rows 0..31 and 32..63 of each 64-row
-    # stripe. Only the second phase of the last stripe reaches rows 240..255.
+    # Both phases can straddle the overlap. Each tile owns rows from its
+    # unshifted start onward, even if the reads had to be end-aligned.
     first, second = kernel.split("scf.for %eit2 =")
-    first = replace_once(first, STORE, f"""scf.if %full {{
-      {STORE}
-    }}""")
-    second = replace_once(second, STORE, f"""%cut = index.constant {PREFIX} : index
-    %unique = index.cmp uge, %gr, %cut : index
+    guarded = f"""%owned = index.cmp uge, %gr, %cut : index
     scf.if %full {{
       {STORE}
     }} else {{
-      scf.if %unique {{
+      scf.if %owned {{
         {STORE}
       }}
-    }}""")
-    return first + "scf.for %eit2 =" + second
+    }}"""
+    return (replace_once(first, STORE, guarded) + "scf.for %eit2 ="
+            + replace_once(second, STORE, guarded))
 
 
 def pipeline_k(kernel: str) -> str:
@@ -93,25 +89,32 @@ def pipeline_k(kernel: str) -> str:
 def image_projection(source: str) -> str:
     start = source.index("kernel.def target(@lw_rdna3_w32) @linear_256x128_bf16_rdna3(")
     kernel = source[start:source.index("\n}", source.index("} launch(", start)) + 2]
-    kernel = replace_once(kernel, "@linear_256x128_bf16_rdna3(", "@qwen_wide_720p(")
-    kernel = replace_once(kernel, "%gx = index.div %rows, %c256", f"%gx = index.constant {TILES}")
-    kernel = replace_once(kernel, "%row_tiles = index.div %rows, %c256",
-                          f"%row_tiles = index.constant {TILES}")
+    kernel = replace_once(kernel, "@linear_256x128_bf16_rdna3(", "@qwen_wide(")
+    # Launch and device-side swizzle must use the same ceil(rows / 256).
+    for count in ("gx", "row_tiles"):
+        kernel = replace_once(kernel, f"%{count} = index.div %rows, %c256", f"""%c255 = index.constant 255 : index
+  %padded = index.add %rows, %c255 : index
+  %{count} = index.div %padded, %c256""")
+    # The stage linker specializes image_tokens once per geometry. Even
+    # unused kernel roots must compile for images smaller than one tile.
     kernel = replace_once(kernel,
-                          "%rows = index.assume %rows_arg [ge(%rows_arg, 256), multiple_of(%rows_arg, 256)]",
-                          f"%rows = index.constant {ROWS}")
-    # End-align the last tile so all vector loads stay inside the real view.
-    # Redundant reads are safe. guard_stores excludes every overlapping write.
+                          "%rows = index.assume %rows_arg [ge(%rows_arg, 256), multiple_of(%rows_arg, 256)] : index",
+                          """%images = config.get @qwen21.image_tokens : index
+  %eligible = index.cmp uge, %images, %c256 : index
+  %rows = scf.if %eligible -> (index) {
+    scf.yield %images : index
+  } else {
+    scf.yield %c256 : index
+  }""")
     kernel = replace_once(kernel, "%row_origin = index.mul %row_group, %c256 : index",
-                          f"""%last = index.constant {TILES - 1} : index
-  %full = index.cmp ult, %row_group, %last : index
-  %row_origin = scf.if %full -> (index) {{
-    %base = index.mul %row_group, %c256 : index
-    scf.yield %base : index
-  }} else {{
-    %end = index.constant {ROWS - TILE} : index
+                          """%cut = index.mul %row_group, %c256 : index
+  %end = index.sub %rows, %c256 : index
+  %full = index.cmp ule, %cut, %end : index
+  %row_origin = scf.if %full -> (index) {
+    scf.yield %cut : index
+  } else {
     scf.yield %end : index
-  }}""")
+  }""")
     return guard_stores(pipeline_k(kernel))
 
 
@@ -140,6 +143,7 @@ def specialize(package: Path) -> None:
     tensor = package / "library/motif/tensor"
     wide = tensor / "linear_wide.loom"
     source = wide.read_text(encoding="utf-8")
+    source += f"\n{IMAGE_CONFIG}\n"
     wide.write_text(source + "\n" + image_projection(source) + "\n", encoding="utf-8", newline="\n")
     rotary = tensor / "rotary.loom"
     rotary.write_text(head_major(rotary.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
@@ -148,15 +152,23 @@ def specialize(package: Path) -> None:
 
     proj = package / "program/dit_projections.loom"
     code = proj.read_text(encoding="utf-8")
-    declaration = """kernel.decl @qwen_wide_720p(%rows: index, %inputs: index, %outputs: index) launch(%rows: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %output: buffer)"""
+    declaration = """kernel.decl @qwen_wide(%rows: index, %inputs: index, %outputs: index) launch(%rows: index, %inputs: index, %outputs: index, %input: buffer, %weight: buffer, %output: buffer)"""
     code = replace_once(code, "target.decl @device", "target.decl @device\n" + declaration)
     fallback = next(line for line in code.splitlines()
                     if "command.launch @cmd_linear_64x64_bf16[%rows, %inputs," in line)
-    code = replace_once(code, fallback, f"""    %image_rows = index.constant {ROWS} : index
-    %is_720p = index.cmp eq, %rows, %image_rows : index
-    scf.if %is_720p {{
-      kernel.launch @qwen_wide_720p[%rows, %inputs, %outputs](%rows, %inputs, %outputs, %input, %weight, %output) : [index, index, index](index, index, index, buffer, buffer, buffer)
-    }} else {{
-  {fallback}
-    }}""")
+    # Include exact tiles too. The old aligned branch expects row-major inputs.
+    start = code.index("  %c0 =", code.index("@qwen21.dit_linear("))
+    end = code.index("  command.return", start)
+    code = code[:start] + f"""  %tile_rows = index.constant {TILE} : index
+  %image_rows = config.get @qwen21.image_tokens : index
+  %is_image = index.cmp eq, %rows, %image_rows : index
+  %enough = index.cmp uge, %rows, %tile_rows : index
+  %wide = scalar.andi %is_image, %enough : i1
+  scf.if %wide {{
+    kernel.launch @qwen_wide[%rows, %inputs, %outputs](%rows, %inputs, %outputs, %input, %weight, %output) : [index, index, index](index, index, index, buffer, buffer, buffer)
+  }} else {{
+    %no_res = scalar.constant false : i1
+{fallback}
+  }}
+""" + code[end:]
     proj.write_text(code, encoding="utf-8", newline="\n")

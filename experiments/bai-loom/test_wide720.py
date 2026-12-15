@@ -1,35 +1,60 @@
+import argparse
 import itertools
 import unittest
 
-from wide720 import (PREFIX, ROWS, STORE, TILE, TILES, contiguous_residual,
+from probe import accepts, parse_size
+from wide720 import (STORE, TILE, contiguous_residual,
                      guard_stores, head_major, pipeline_k, replace_once)
 
 
-class DispatchTests(unittest.TestCase):
-    def test_720p_gemm_tiles_cover_every_output_once(self):
-        self.assertEqual(ROWS, 1280 // 16 * (720 // 16))
-        self.assertEqual(ROWS - PREFIX, 16)
-        for inputs, outputs in [(64, 4096), (4096, 4096), (4096, 12288), (12288, 4096)]:
-            with self.subTest(inputs=inputs, outputs=outputs):
-                self.assertEqual(inputs % 64, 0)
-                self.assertEqual(outputs % 128, 0)
-                columns = outputs // 128
-                counts = bytearray(ROWS * columns)
-                # Each unit represents all 16 vectors of eight BF16 columns.
-                for flat in range(TILES * columns):
-                    group, slot = divmod(flat, 4 * columns)
-                    height = min(4, TILES - group * 4)
-                    col, row = divmod(slot, height)
-                    tile = group * 4 + row
-                    full = tile < TILES - 1
-                    start = tile * TILE if full else ROWS - TILE
-                    self.assertTrue(0 <= start <= ROWS - TILE)
-                    for phase, local in itertools.product((0, 32), range(128)):
-                        stripe, lane = divmod(local, 32)
-                        r = start + 64 * stripe + phase + lane
-                        if full or (phase == 32 and r >= PREFIX):
-                            counts[r * columns + col] += 1
-                self.assertEqual(counts.count(1), len(counts))
+class TestDispatchProperty(unittest.TestCase):
+    def test_prop_geometry_checks_both_axes_and_patch_count(self):
+        rules = {
+            "width": {"minimum": 64, "maximum": 8192, "multiple_of": 16},
+            "height": {"minimum": 64, "maximum": 8192, "multiple_of": 16},
+            "text_tokens": {"minimum": 16, "multiple_of": 16},
+            "image_patches": {"multiple_of": 16},
+            "combined_sequence": {"maximum": 65536},
+        }
+        for size in ("128x128", "272x256", "480x256", "1024x1024", "1280x720", "1280x736"):
+            width, height = parse_size(size)
+            self.assertEqual(f"{width}x{height}", size)
+            for w, h in ((width, height), (height, width)):
+                self.assertTrue(accepts(rules, w, h, 128))
+                self.assertFalse(accepts(rules, w + 1, h, 128))
+        for w, h in ((80, 80), (48, 256), (4096, 4096), (8208, 256)):
+            self.assertFalse(accepts(rules, w, h, 128))
+        for invalid in ("", "0x64", "1280", "1280x", "1280x720x1", "-64x64"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                parse_size(invalid)
+
+    def test_prop_end_aligned_reads_and_disjoint_writes(self):
+        # All legal patch counts, including the one-tile case and every
+        # 16-row tail. Earlier tiles own contiguous full-width intervals.
+        for rows in range(TILE, 65536, 16):
+            tiles = (rows + TILE - 1) // TILE
+            cut = (tiles - 1) * TILE
+            origin = min(cut, rows - TILE)
+            self.assertGreaterEqual(origin, 0)
+            self.assertLessEqual(origin + TILE, rows)
+            written = []
+            for phase, local in itertools.product((0, 32), range(128)):
+                stripe, lane = divmod(local, 32)
+                row = origin + stripe * 64 + phase + lane
+                if row >= cut:
+                    written.append(row)
+            self.assertEqual(sorted(written), list(range(cut, rows)), rows)
+
+    def test_prop_swizzle_covers_each_output_tile_once(self):
+        # Exhaust all four possible final group heights and both output widths.
+        for tiles, columns in itertools.product((*range(1, 18), 255, 256), (32, 96)):
+            counts = bytearray(tiles * columns)
+            for flat in range(tiles * columns):
+                group, slot = divmod(flat, 4 * columns)
+                height = min(4, tiles - group * 4)
+                col, row = divmod(slot, height)
+                counts[(group * 4 + row) * columns + col] += 1
+            self.assertEqual(counts.count(1), len(counts))
 
     def test_both_write_phases_must_survive_specialization(self):
         for first, second in itertools.product(range(4), repeat=2):
@@ -39,11 +64,11 @@ class DispatchTests(unittest.TestCase):
                     guard_stores(body)
                 continue
             a, b = guard_stores(body).split("scf.for %eit2 =")
-            self.assertEqual(a.count(STORE), 1)
-            self.assertEqual(b.count(STORE), 2)
-            self.assertIn("scf.if %full", a)
-            self.assertIn("scf.if %full", b)
-            self.assertIn("scf.if %unique", b)
+            for phase in (a, b):
+                self.assertEqual(phase.count(STORE), 2)
+                self.assertIn("index.cmp uge, %gr, %cut", phase)
+                self.assertIn("scf.if %full", phase)
+                self.assertIn("scf.if %owned", phase)
 
     def test_rotary_grid_is_a_bijection(self):
         source = """kernel.def @head_rmsnorm_rotary_interleaved_128_bf16() {
@@ -56,7 +81,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("workgroups(%heads, %rows,", result)
         self.assertIn("%row = kernel.workgroup.id<y>", result)
         self.assertIn("%head = kernel.workgroup.id<x>", result)
-        for rows, heads in itertools.product((1, 16, 128, 256, ROWS), (1, 8, 32)):
+        for rows, heads in itertools.product((1, 16, 128, 256, 3600, 3680), (1, 8, 32)):
             indices = [y * heads + x for y in range(rows) for x in range(heads)]
             self.assertEqual(indices, list(range(rows * heads)))
 
@@ -108,7 +133,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("workgroups(%c4, %rows,", result)
         self.assertIn("%row = kernel.workgroup.id<y>", result)
         self.assertIn("%cg = kernel.workgroup.id<x>", result)
-        for rows in (1, 128, 256, ROWS):
+        for rows in (1, 128, 256, 3600, 3680):
             # Every group covers 256 threads times four consecutive elements.
             offsets = [row * 4096 + group * 1024 for row in range(rows) for group in range(4)]
             self.assertEqual(offsets, list(range(0, rows * 4096, 1024)))
