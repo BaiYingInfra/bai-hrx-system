@@ -66,9 +66,31 @@ def write_blocks(source: str, *, norm: bool, rdna4=False) -> str:
     return replace_once(source, "    // packed stores", body)
 
 
+def schedule_attention(source: str) -> str:
+    """Spread query groups across heads so concurrent workgroups read different K/V rows.
+
+    The rdna3 and rdna4 DiT attention kernels launch workgroups as (qgroup, head).
+    With row-major K/V (8 KiB row stride), concurrent workgroups of one head
+    contend on the same cache lines; putting head on x spreads them across the
+    tensor. Outputs are bit-identical. Measured on AI 300W Windows (gfx1151):
+    1920x1088 66.6 s -> 48.8-49.1 s, 1024x1024 25.2 s -> 21.1-21.6 s,
+    1280x736 unchanged.
+    """
+    grid = "kernel.launch.config workgroups(%qg, %heads, %c1) workgroup_size(%cwg, %c1, %c1) : index"
+    swapped_grid = "kernel.launch.config workgroups(%heads, %qg, %c1) workgroup_size(%cwg, %c1, %c1) : index"
+    qgroup = "%qgroup = kernel.workgroup.id<x> : index"
+    head = "%h_raw = kernel.workgroup.id<y> : index"
+    if (source.count(grid) != 2 or source.count(qgroup) != 2
+            or source.count(head) != 2):
+        raise ValueError("unexpected attention kernel schedule")
+    return (source.replace(grid, swapped_grid)
+            .replace(qgroup, "%qgroup = kernel.workgroup.id<y> : index")
+            .replace(head, "%h_raw = kernel.workgroup.id<x> : index"))
+
+
 def write_attention(source: str) -> str:
     # Keep the layout contract with either expansion of the attention template.
-    return write_blocks(write_blocks(source, norm=False), norm=False, rdna4=True)
+    return schedule_attention(write_blocks(write_blocks(source, norm=False), norm=False, rdna4=True))
 
 
 def write_mlp(source: str) -> str:

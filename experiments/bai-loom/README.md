@@ -115,6 +115,22 @@ AI 300W 的 Windows Release 服务来自 `e44bed8c`。对照为 `a2161d3f` 的�
 
 另用「实验边界」中的性能采样参数直接请求首张 720P。两组各丢失 968 条记录，仅比较记录到的同次数调用。1392 次宽投影从 9813.097 ms 降至 8377.591 ms。230 次注意力从 2148.525 ms 降至 2122.621 ms，266 次 SwiGLU 从 226.553 ms 升至 241.606 ms，466 次调制归一化从 100.057 ms 升至 106.797 ms。主要收益来自宽投影。表中整图耗时均关闭性能采样。
 
+## 第六轮 注意力工作组调度（2026-12-24）
+
+DiT 注意力内核 `@attn_mha_128_bf16_rdna3` / `@attn_mha_128_bf16` 原发射网格为 `x=qgroup, y=head`。Q/K/V 在显存中为行优先 `[rows, 4096]`（行步长 8 KiB），40 个 CU 并发执行同一 head 的多个 qgroup 时集中访问同一批行，图像 token 越多、qgroup 越多，L2 与存储体争用越明显。把网格改为 `x=head, y=qgroup`（`kernel.workgroup.id` 的 x/y 随同交换）只改变工作组调度顺序，不改变任何算术、数值顺序或输出布局。
+
+`blocked720.specialize_activations` 在改写 attention_expanded 激活布局后调用 `schedule_attention` 完成上述交换，仍由准备命令的 `--blocked-activations` 启用；不开该开关的旧路径不受影响。
+
+同机复测（AI 300W Windows，gfx1151，bai-loom 0.1.1 引擎包，固定立方体提示词、seed 42、8 步，暖态客户端墙钟，输出 PNG 的 SHA-256 与改动前逐字节一致）：
+
+| 分辨率 | 改动前 | 改动后 | 变化 |
+| --- | ---: | ---: | ---: |
+| 1024×1024 | 24.70–25.48 s | 21.12–21.63 s | 约 -14%～-16% |
+| 1280×736 | 16.98–17.19 s | 17.11–17.21 s | 持平（±1%） |
+| 1920×1088 | 66.29–66.89 s | 48.73–49.06 s | 约 -26% |
+
+对照实验：去掉预览包（恢复单次提交）后在原网格下 1024×1024 为 22.82 s、1920×1088 为 66.17 s（输出哈希同样一致）；与网格交换叠加后无进一步收益（21.25–21.63 s）。把 `qwen_wide` 的 L2 swizzle 组大小由 4 改为 8 反而慢 0.4–0.6 s，未采用。单元测试见 `test_blocked720.py` 中 `schedule_attention` 用例。
+
 ## Windows 复跑
 
 先构建 loom-link、loom-compile、loom-serve。将 `$tools` 设为构建输出的 `loom/src/loom/tools` 目录，`$weights` 设为原始模型目录，`$run` 设为同盘新目录。在此脚本目录运行，需 Python 3.12、Pillow 和 hf CLI。

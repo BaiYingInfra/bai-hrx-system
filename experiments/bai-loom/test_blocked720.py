@@ -1,6 +1,6 @@
 import unittest
 
-from blocked720 import TILE, blocked_reads, write_attention, write_blocks, write_mlp
+from blocked720 import TILE, blocked_reads, schedule_attention, write_attention, write_blocks, write_mlp
 
 
 class TestActivationLayoutProperty(unittest.TestCase):
@@ -60,8 +60,16 @@ class TestActivationLayoutProperty(unittest.TestCase):
         self.assertIn("scalar.andi %is_image, %is_block", patched)
         self.assertIn("index.cmp eq, %rows, %image_rows", patched)
         attention = [stores(8, v, "ov", "sq_st", "qg_c", "[%q_tokens]x[%width]") for v in ("yo", "yb")]
-        both = write_attention("\n".join(attention))
+        schedule = "\n".join([
+            "  kernel.launch.config workgroups(%qg, %heads, %c1) workgroup_size(%cwg, %c1, %c1) : index",
+            "  %qgroup = kernel.workgroup.id<x> : index",
+            "  %h_raw = kernel.workgroup.id<y> : index"] * 2)
+        source = schedule + "\n" + "\n".join(attention)
+        both = write_attention(source)
         self.assertEqual(both.count("index.cmp eq, %q_tokens, %image_rows"), 2)
+        self.assertEqual(both.count("workgroups(%heads, %qg, %c1)"), 2)
+        self.assertEqual(both.count("%qgroup = kernel.workgroup.id<y> : index"), 2)
+        self.assertEqual(both.count("%h_raw = kernel.workgroup.id<x> : index"), 2)
         mlp = "    vector.store %outb, %o_v[%svec, %c0] : vector<4xbf16>, view<[%vec_elems]x4xbf16>"
         self.assertIn("index.mul %image_rows, %channels", write_mlp(mlp))
         for before, after in ((norm, patched), ("\n".join(attention), both), (mlp, write_mlp(mlp))):
@@ -73,4 +81,19 @@ class TestActivationLayoutProperty(unittest.TestCase):
             self.assertEqual(after.count(", %dst["), len(before.splitlines()))
         for missing in attention:
             with self.assertRaises(ValueError):
-                write_attention(missing)
+                write_attention(schedule + "\n" + "\n".join(attention[:attention.index(missing)] + attention[attention.index(missing) + 1:]))
+
+    def test_attention_schedule_spreads_heads_across_workgroups(self):
+        lines = [
+            "  kernel.launch.config workgroups(%qg, %heads, %c1) workgroup_size(%cwg, %c1, %c1) : index",
+            "  %qgroup = kernel.workgroup.id<x> : index",
+            "  %h_raw = kernel.workgroup.id<y> : index",
+        ]
+        source = "\n".join(lines * 2)
+        patched = schedule_attention(source)
+        self.assertEqual(patched.count("workgroups(%heads, %qg, %c1)"), 2)
+        self.assertEqual(patched.count("%qgroup = kernel.workgroup.id<y> : index"), 2)
+        self.assertEqual(patched.count("%h_raw = kernel.workgroup.id<x> : index"), 2)
+        for missing in range(3):
+            with self.assertRaises(ValueError):
+                schedule_attention("\n".join(lines[:missing] + lines[missing + 1:] + lines * 2))
